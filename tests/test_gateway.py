@@ -118,10 +118,12 @@ def test_parse_target_garbage():
 
 N_UTXOS = 7          # fake answer size; the fixture caps the gateway at 5
 CAP = 5
+BATCH = 6            # the fixture's "first N": one output is left out
 
 
 class FakeIndexerRpc(BaseHTTPRequestHandler):
     ledger = True        # False: a birth-only index, getorchidbalance -5
+    limits: list = []    # the limit each lookup call carried
 
     def do_POST(self):
         call = json.loads(self.rfile.read(
@@ -133,16 +135,23 @@ class FakeIndexerRpc(BaseHTTPRequestHandler):
                       "schema": "3", "chain": "main",
                       "activation_height": None}
         elif method == "getlatent":
+            limit = call["params"][1]
+            self.limits.append((method, limit))
             result = {"valued_at_height": 975000, "chainwork": "beef",
-                      "seeds": 42,
+                      "seeds": 42, "utxo_count": N_UTXOS,
+                      "cut_off": N_UTXOS > limit,
                       "utxos": [{"txid": "00" * 32, "vout": i,
                                  "runs": [[100, 10]], "sats": 10,
                                  "latent_sats": 10, "seeds": 0}
-                                for i in range(N_UTXOS)]}
+                                for i in range(min(N_UTXOS, limit))]}
         elif method == "getorchidbalance" and self.ledger:
-            result = {"height": 975000, "seeds": 700,
-                      "utxos": [{"txid": "00" * 32, "vout": 1, "seeds": 500},
-                                {"txid": "00" * 32, "vout": 6, "seeds": 200}]}
+            limit = call["params"][1]
+            self.limits.append((method, limit))
+            rows = [{"txid": "00" * 32, "vout": 1, "seeds": 500},
+                    {"txid": "00" * 32, "vout": 6, "seeds": 200}]
+            rows = [u for u in rows if u["vout"] < limit]
+            result = {"height": 975000, "utxos": rows,
+                      "seeds": sum(u["seeds"] for u in rows)}
         elif method == "getorchidbalance":
             error = {"code": -5, "message": "no ledger half"}
         else:
@@ -171,7 +180,9 @@ def gateway(tmp_path, request):
     cookie.write_text("__cookie__:x")
     rpc = Rpc(f"http://127.0.0.1:{backend.server_port}", None,
               cookie_path=str(cookie))
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(rpc, CAP))
+    request.param.limits = []
+    srv = ThreadingHTTPServer(("127.0.0.1", 0),
+                              make_handler(rpc, CAP, BATCH))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{srv.server_port}"
     srv.shutdown()
@@ -198,23 +209,53 @@ def test_info(gateway):
     assert "max-age=60" in headers["Cache-Control"]
 
 
-def test_address_totals_exact_rows_capped(gateway):
+def test_address_first_batch_only_rows_capped(gateway):
     status, body, _ = get(gateway + "/v1/address/" + GENESIS_B58)
     assert status == 200
     assert body["script"] == GENESIS_SCRIPT
     assert body["seeds"] == 42
-    # totals over ALL utxos, rows capped, and it says so
-    assert body["sats"] == N_UTXOS * 10
+    # every lookup call asks for the first BATCH outputs, never all
+    assert FakeIndexerRpc.limits == [("getlatent", BATCH),
+                                     ("getorchidbalance", BATCH)]
+    # the count is the whole address; the amounts cover the first BATCH
     assert body["utxo_count"] == N_UTXOS
+    assert (body["cut_off"], body["limit"]) == (True, BATCH)
+    assert body["sats"] == BATCH * 10
+    assert body["latent_sats"] == BATCH * 10
+    # rows capped on top of that, and it says so
     assert len(body["utxos"]) == CAP
     assert body["truncated"] is True
     assert body["height"] == 975000
 
 
+def test_default_batch_is_the_claim_batch(tmp_path):
+    from claimstones.wallet.land import CLAIM_BATCH
+    backend = HTTPServer(("127.0.0.1", 0), FakeIndexerRpc)
+    threading.Thread(target=backend.serve_forever, daemon=True).start()
+    cookie = tmp_path / "rpc.cookie"
+    cookie.write_text("__cookie__:x")
+    rpc = Rpc(f"http://127.0.0.1:{backend.server_port}", None,
+              cookie_path=str(cookie))
+    FakeIndexerRpc.limits = []
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(rpc, CAP))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        _, body, _ = get(f"http://127.0.0.1:{srv.server_port}/v1/address/"
+                         + GENESIS_B58)
+        assert CLAIM_BATCH == 550
+        assert FakeIndexerRpc.limits[0] == ("getlatent", CLAIM_BATCH)
+        assert (body["utxo_count"], body["cut_off"], body["limit"]) == (
+            N_UTXOS, False, CLAIM_BATCH)
+        assert body["sats"] == N_UTXOS * 10
+    finally:
+        srv.shutdown()
+        backend.shutdown()
+
+
 def test_address_settled_orchids(gateway):
     status, body, _ = get(gateway + "/v1/address/" + GENESIS_B58)
     assert status == 200
-    assert body["settled_seeds"] == 700
+    assert body["settled_seeds"] == 500        # vout 6 is past the batch
     rows = {u["vout"]: u["settled_seeds"] for u in body["utxos"]}
     assert rows == {0: 0, 1: 500, 2: 0, 3: 0, 4: 0}     # capped rows
 

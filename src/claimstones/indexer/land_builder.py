@@ -16,8 +16,8 @@ something (land.py says why).
     answer    {"psbt": "<base64>",
                "summary": {"inputs", "input_sats", "carrier_sats",
                            "return_sats", "fee_sats", "fee_rate", "seeds",
-                           "height", "orchids_to_coins",
-                           "orchids_to_latent_sats"},
+                           "height", "utxo_count", "cut_off",
+                           "orchids_to_coins", "orchids_to_latent_sats"},
                "as_of"}
 
 What the builder refuses, beyond what build_collect refuses itself:
@@ -26,9 +26,10 @@ by every indexer), an address of another network, script hex instead of
 an address, the same address on both sides, and legacy funding
 addresses (1.../m.../n...): their signer needs the raw previous
 transactions, which this server cannot fetch from a pruned node without
-a transaction index. It spends every coin on the address; past the
-size nodes relay (100 000 vB: about 1 450 segwit or 1 700 taproot
-coins) build_collect refuses.
+a transaction index. It spends the first CLAIM_BATCH (550) outputs of
+the address in outpoint order: all of them for nearly every address,
+and a larger one is claimed in batches ("cut_off" true, "utxo_count"
+the whole count; land-psbt.md §Batches).
 Taproot and segwit inputs carry witness_utxo only; the signing wallet
 adds the previous transactions from its own history where its signer
 wants them (land-psbt.md §Answer).
@@ -54,7 +55,7 @@ if __package__ in (None, ""):
         os.path.abspath(__file__)))))
 from claimstones.indexer.gateway import _HEX, BadTarget, parse_target
 from claimstones.wallet.collect import plan_collect
-from claimstones.wallet.land import TemplateError, script_type
+from claimstones.wallet.land import CLAIM_BATCH, TemplateError, script_type
 from claimstones.wallet.rpc import (NO_NODE, NODE_ERROR, IndexerRpc,
                                     RpcUnreachable, WalletRpcError)
 
@@ -138,8 +139,9 @@ def build(rpc: IndexerRpc, request: dict, fee_blocks: int = 3) -> dict:
         # What the orchid address already holds, for the page's warning:
         # unclaimed bitcoin there means a wallet that spends from it, or
         # an address that is not the claimer's at all (a faucet's, in
-        # the signet trial). A warning, never a refusal.
-        held = rpc.getaddressutxos(orchids.hex())
+        # the signet trial). A warning, never a refusal. Bounded like
+        # every lookup: the first outputs are enough to warn.
+        held = rpc.getaddressutxos(orchids.hex(), CLAIM_BATCH)
     except WalletRpcError as e:
         if e.code in (NO_NODE, NODE_ERROR):
             raise Unavailable(e.message) from None
@@ -160,6 +162,9 @@ def build(rpc: IndexerRpc, request: dict, fee_blocks: int = 3) -> dict:
             "fee_rate": fee_rate,
             "seeds": plan.seeds,
             "height": plan.valued_at_height,
+            "utxo_count": (plan.utxo_count if plan.utxo_count is not None
+                           else len(s.inputs)),
+            "cut_off": plan.cut_off,
             "orchids_to_coins": len(held),
             "orchids_to_latent_sats": sum(u.get("latent_sats", 0)
                                           for u in held),

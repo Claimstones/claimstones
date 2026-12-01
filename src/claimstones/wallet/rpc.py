@@ -54,6 +54,10 @@ def _http_transport(url: str, body: bytes, headers: dict) -> dict:
         raise RpcUnreachable(f"cannot reach {url}: {e}") from None
 
 
+def _given(limit: int | None) -> tuple:
+    return () if limit is None else (limit,)
+
+
 class IndexerRpc:
     def __init__(self, url: str = DEFAULT_URL, cookie_path: str | None = None,
                  credential: str | None = None,
@@ -90,20 +94,26 @@ class IndexerRpc:
     def getindexinfo(self) -> dict:
         return self.call("getindexinfo")
 
-    def getaddressutxos(self, script_or_address: str) -> list[dict]:
-        return self.call("getaddressutxos", script_or_address)
+    # `limit`: the first N outputs only (indexer-rpc.md §The first N
+    # outputs). Left out of the call when not given, so a wallet that
+    # never limits still talks to a server from before the parameter.
+
+    def getaddressutxos(self, script_or_address: str,
+                        limit: int | None = None) -> list[dict]:
+        return self.call("getaddressutxos", script_or_address,
+                         *_given(limit))
 
     def getbirthruns(self, txid: str, vout: int) -> dict:
         return self.call("getbirthruns", txid, vout)
 
-    def getlatent(self, target) -> dict:
-        return self.call("getlatent", target)
+    def getlatent(self, target, limit: int | None = None) -> dict:
+        return self.call("getlatent", target, *_given(limit))
 
-    def getorchidbalance(self, target) -> dict:
+    def getorchidbalance(self, target, limit: int | None = None) -> dict:
         # Settled balances; the index serves this once the ledger half
         # exists (indexer-rpc.md §Planned). Until then the server
         # answers with an error the caller shows.
-        return self.call("getorchidbalance", target)
+        return self.call("getorchidbalance", target, *_given(limit))
 
     def sendrawtransaction(self, hexstring: str) -> str:
         return self.call("sendrawtransaction", hexstring)

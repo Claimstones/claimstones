@@ -38,19 +38,22 @@ One unspent output's runs, the index's native answer: ordered `[birth_height, sa
  "sats": 8100, "latent_sats": 7500}
 ```
 
-### `getaddressutxos <address | script_hex>`
+### `getaddressutxos <address | script_hex> [limit]`
 
-Every unspent output locked by a script, from the index's address table; the same shape as `getbirthruns`, one entry per outpoint. Addresses are bech32/bech32m with any HRP (`bc`, `tb`, `bcrt`); anything else is passed as scriptPubKey hex. Key derivation is the wallet's business: the wallet derives its addresses (or a watch-only set) and asks per script.
+Every unspent output locked by a script, from the index's address table; the same shape as `getbirthruns`, one entry per outpoint. With `limit`, the first `limit` only (§The first N outputs). Addresses are bech32/bech32m with any HRP (`bc`, `tb`, `bcrt`); anything else is passed as scriptPubKey hex. Key derivation is the wallet's business: the wallet derives its addresses (or a watch-only set) and asks per script.
 
-### `getlatent <address | script_hex | {"txid":..., "vout":...}>`
+### `getlatent <address | script_hex | {"txid":..., "vout":...}> [limit]`
 
-The runs valued in seeds at the node's current tip: `seeds = floor(A_0 · N / (W · L))` with N summed over all latent runs, one floor per the valuation rule (`constants.md`), W the node's cumulative chainwork at `valued_at_height`. Per-UTXO seeds use the same rule per outpoint, so the parts may sum below the whole by at most rounding. Needs the host node (error `-10` without one). The reply carries everything a client needs to recompute the number from `getbirthruns` and its own W — the server shows its work:
+The runs valued in seeds at the node's current tip: `seeds = floor(A_0 · N / (W · L))` with N summed over all latent runs of the outputs listed, one floor per the valuation rule (`constants.md`), W the node's cumulative chainwork at `valued_at_height`. Per-UTXO seeds use the same rule per outpoint, so the parts may sum below the whole by at most rounding. Needs the host node (error `-10` without one). The reply carries everything a client needs to recompute the number from `getbirthruns` and its own W — the server shows its work:
 
 ```json
 {"valued_at_height": 972618, "chainwork": "0000...9c21",
- "seeds": 929, "utxos": [{"txid": "...", "vout": 0, "runs": [[100, 5000]],
-                           "sats": 5000, "latent_sats": 5000, "seeds": 929}]}
+ "seeds": 929, "utxo_count": 1, "cut_off": false,
+ "utxos": [{"txid": "...", "vout": 0, "runs": [[100, 5000]],
+            "sats": 5000, "latent_sats": 5000, "seeds": 929}]}
 ```
+
+`utxo_count` is how many unspent outputs the script has, whatever the limit; `cut_off` is true when `utxos` (and so `seeds`) covers only the first `limit` of them (§The first N outputs).
 
 Wording for display is the wallet's business (`wallet-policy.md` §Wording): "est. orchids to be landed", amounts, never money.
 
@@ -72,9 +75,9 @@ Backward-looking on purpose: it needs no mempool (the host node may run `blockso
 
 The method list with signatures.
 
-### `getorchidbalance <address | script_hex | {"txid":..., "vout":...}>`
+### `getorchidbalance <address | script_hex | {"txid":..., "vout":...}> [limit]`
 
-Settled orchid balances from the ledger half (`indexer.md`), served since 2026-11-13: per-UTXO seeds for every unspent output of the script that holds a nonzero balance, and their sum, at the index height. The shape the CLI wallet consumes for `balance` and Send. Error `-5` for an unknown outpoint, and `-5` with a message naming the cause on an index the fused daemon has never written — a birth-only index has no balances, and the method says so rather than answering 0 (`indexer.md` §The ledger cannot be computed afterwards).
+Settled orchid balances from the ledger half (`indexer.md`), served since 2026-11-13: per-UTXO seeds for every unspent output of the script that holds a nonzero balance, and their sum, at the index height. With `limit`, the balances among the script's first `limit` outputs only (§The first N outputs). The shape the CLI wallet consumes for `balance` and Send. Error `-5` for an unknown outpoint, and `-5` with a message naming the cause on an index the fused daemon has never written — a birth-only index has no balances, and the method says so rather than answering 0 (`indexer.md` §The ledger cannot be computed afterwards).
 
 ```json
 {"height": 980123, "seeds": 12294,
@@ -82,6 +85,17 @@ Settled orchid balances from the ledger half (`indexer.md`), served since 2026-1
 ```
 
 `getindexinfo` carries the ledger's counters beside the birth half's: `lands` (claims counted), `landed` (seeds landed in the orchid ledger; `minted` before 2026-11-25), `burned`, and `ledger_height` — the height from which balances exist, `null` until the fused daemon has run on the index. `time` is the header time (unix) of the block the index is at — asked of the node by the hash the daemon recorded, so it is the index's own tip even while the node is ahead — and `null` on a server without a node; a client shows it as the age of its view, which flags a stalled node, daemon or chain.
+
+## The first N outputs
+
+A script can hold a great many outputs: the largest address has over 1.5 million, and reading and valuing all of them takes minutes and answers in hundreds of megabytes. So `getaddressutxos`, `getlatent` and `getorchidbalance` take an optional `limit` (a whole number from 1; `-32602` otherwise), added 2026-12-01:
+
+- With `limit`, only the script's first `limit` outputs are read: the cost of a call is bounded whatever the script holds. Without it the answer is complete, as before.
+- **First** means outpoint order, txid bytes as stored (the reverse of the displayed hex) and then vout: the address table's own order, the same for every reader and every server. Outputs of blocks the daemon has not yet flushed are merged in before the cut. So once the first N are spent, the next lookup's first N are the next ones.
+- `getorchidbalance` cuts at the same place: balances among the first `limit` outputs, not the first `limit` balances.
+- `getlatent` always reports `utxo_count`, the script's whole count (it costs no reads), and `cut_off`.
+
+The public gateway (`gateway.md`) and the land builder (`land-psbt.md` §Batches) always pass a limit, 550; a wallet asking about its own addresses normally does not.
 
 ## Planned, not yet served
 - **Confirmation status** for a relayed transaction (`gettxstatus`): mempool / confirming / settled / dropped, as the node sees it. **[decide]** whether a pure passthrough of the node's `getrawtransaction` verbosity is enough.

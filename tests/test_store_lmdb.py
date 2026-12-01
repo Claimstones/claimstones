@@ -262,3 +262,80 @@ def test_writer_clears_dead_readers_and_measures_live_ones(tmp_path):
         assert store.reader_lag == 0
     finally:
         store.close()
+
+
+# --- the first N outputs of a script (indexer-rpc.md §The first N) ---
+
+def _five_outputs(store):
+    """Three committed outputs and two in the hot window, interleaved in
+    outpoint order: tid 1 (hot), 2, 3 (hot), 4, 5."""
+    store.begin()
+    for n in (2, 4, 5):
+        store.put(tid(n), 0, P2WPKH, [(0, S)], height=10, seeds=n)
+    store.put(tid(9), 0, OTHER, [(0, S)], height=10, seeds=9)
+    store.commit()
+    store.begin()
+    for n in (1, 3):
+        store.put(tid(n), 0, P2WPKH, [(0, S)], height=11, seeds=n)
+    assert len(store.hot) == 2
+
+
+def test_by_script_limit_cuts_in_outpoint_order_across_the_hot_window(tmp_path):
+    store = LmdbBirthStore(str(tmp_path / "db"), map_mb=64)
+    try:
+        _five_outputs(store)
+        ids = lambda rows: [t_ for t_, *_ in rows]
+        assert ids(store.by_script(P2WPKH)) == [tid(n) for n in (1, 2, 3, 4, 5)]
+        assert ids(store.by_script(P2WPKH, limit=3)) == [tid(1), tid(2), tid(3)]
+        assert ids(store.by_script(P2WPKH, limit=9)) == [tid(n) for n in (1, 2, 3, 4, 5)]
+        assert store.count_by_script(P2WPKH) == 5
+        assert store.count_by_script(OTHER) == 1
+        assert store.count_by_script(b"\x51") == 0
+        # the same cut for balances: the first N outpoints, not the first
+        # N that hold a balance
+        assert store.balances_by_script(P2WPKH, limit=2) == [
+            (tid(1), 0, 1), (tid(2), 0, 2)]
+        assert len(store.balances_by_script(P2WPKH)) == 5
+        # committed, the answers are the same
+        store.commit()
+        assert ids(store.by_script(P2WPKH, limit=3)) == [tid(1), tid(2), tid(3)]
+        assert store.count_by_script(P2WPKH) == 5
+    finally:
+        store.close()
+
+
+def test_by_script_limit_reads_only_the_first_n(tmp_path):
+    """The point of the limit: an address with many outputs costs N
+    record reads, and after the first N are spent the next N are first."""
+    store = LmdbBirthStore(str(tmp_path / "db"), map_mb=64)
+    try:
+        store.begin()
+        for n in range(1, 41):
+            store.put(tid(n), 0, P2WPKH, [(0, S)], height=10)
+        store.commit()
+        reads = []
+        real = store.env.begin
+
+        class Counting:
+            def __init__(self, txn):
+                self._t = txn
+            def get(self, key, **kw):
+                reads.append(bytes(key))
+                return self._t.get(key, **kw)
+            def __getattr__(self, name):
+                return getattr(self._t, name)
+
+        store._read = lambda: Counting(real())
+        first = store.by_script(P2WPKH, limit=10)
+        assert [t_ for t_, *_ in first] == [tid(n) for n in range(1, 11)]
+        assert len(reads) == 10
+        del store._read
+        store.begin()
+        for t_, vout, _ in first:
+            store.take(t_, vout, 11)
+        store.commit()
+        assert [t_ for t_, *_ in store.by_script(P2WPKH, limit=10)] == [
+            tid(n) for n in range(11, 21)]
+        assert store.count_by_script(P2WPKH) == 30
+    finally:
+        store.close()

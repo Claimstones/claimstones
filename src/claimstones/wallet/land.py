@@ -50,6 +50,15 @@ SEQUENCE = 0xFFFFFFFD
 # is the only bound on their number (spec/land-psbt.md §Refusals).
 MAX_RELAY_VSIZE = 100_000
 
+# How many outputs of one address a lookup reads and a claim-and-collect
+# spends: the first CLAIM_BATCH in outpoint order, the rest in later
+# claims (spec/land-psbt.md §Batches). One number for every address
+# type, below what MAX_RELAY_VSIZE allows the largest input: a legacy
+# input signed with an uncompressed key is up to 181 vB, 550 of them
+# about 99 700 vB. The builder cannot see the key behind an address, so
+# the number has to hold for the worst one.
+CLAIM_BATCH = 550
+
 # Core's dust thresholds at the default 3 sat/vB relay rate, per the
 # script type of the output that would receive the sats.
 _DUST = {"tr": 330, "wpkh": 294, "sh(wpkh)": 540, "pkh": 546}

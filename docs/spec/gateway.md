@@ -1,8 +1,8 @@
 # Spec 7 — Public gateway (draft)
 
 What stands between the internet and the indexer RPC. Spec 6's server is
-built for wallets and operators — JSON-RPC, cookie auth, unbounded
-answers — and is never exposed publicly. The gateway
+built for wallets and operators — JSON-RPC, cookie auth, answers
+unbounded unless asked otherwise — and is never exposed publicly. The gateway
 (`claimstones.indexer.gateway`) is the only process a public edge may
 reach: GET-only HTTP, two paths, bounded JSON answers shaped for a
 website where a visitor pastes an address and reads what it holds.
@@ -50,12 +50,21 @@ answer).
 {"target": "...", "script": "...", "height": 975041,
  "chainwork": "...", "seeds": 101, "settled_seeds": 310000,
  "sats": 123456, "latent_sats": 123456, "utxo_count": 731,
+ "cut_off": true, "limit": 550,
  "utxos": [...at most --max-utxos rows...], "truncated": true,
  "as_of": 1794120000}
 ```
 
-Totals (`seeds`, `settled_seeds`, `sats`, `latent_sats`, `utxo_count`)
-are always exact; only the `utxos` rows are capped (default 100), and
+A lookup reads and values only the first `limit` outputs of the address
+(550, what one claim spends: `land-psbt.md` §Batches; the order is Spec
+6 §The first N outputs), so it costs the same whatever the address
+holds (since 2026-12-01; a full read of a large address took from half
+a minute to minutes). `utxo_count` is always the whole count. When the
+address has more than `limit` outputs, `cut_off` is true and the
+amounts (`seeds`, `settled_seeds`, `sats`, `latent_sats`) cover the
+first `limit` only; otherwise they are the address's exact totals. A
+frontend must say so when `cut_off` is true. The `utxos` rows are
+capped further (default 100), and
 `truncated` says when they were. `seeds` is Spec 6 `getlatent`'s
 valuation seeds, the orchids still to be claimed; `settled_seeds` the
 orchids already on the script (Spec 6 `getorchidbalance`: landed and

@@ -4,7 +4,8 @@
 
 The indexer RPC (rpc.py, docs/spec/indexer-rpc.md) is never exposed to
 the internet: it is a JSON-RPC surface with cookie auth, and its answers
-are unbounded (an exchange address can hold a hundred thousand UTXOs).
+are unbounded unless asked otherwise (an exchange address can hold over
+a million UTXOs).
 This gateway is the piece that *is* exposed — through an edge proxy that
 owns TLS, rate limiting and caching — and it is shaped for that job:
 
@@ -14,8 +15,12 @@ owns TLS, rate limiting and caching — and it is shaped for that job:
   scriptPubKey in hex. An address of another network than the index's
   is refused, never answered "empty". The indexer RPC itself stays
   bech32/hex only; being friendly is this layer's job.
-- Responses are bounded: totals are always exact, the UTXO list is
-  capped at --max-utxos rows and says so with "truncated".
+- Lookups are bounded: only the first CLAIM_BATCH outputs of an address
+  are read and valued (wallet/land.py: what one claim spends), whatever
+  the address holds. "utxo_count" is always the whole count; "cut_off"
+  says the amounts cover only the first "limit" outputs.
+- Responses are bounded: the UTXO list is capped at --max-utxos rows and
+  says so with "truncated".
 - Every answer names the height and time it was computed at ("height",
   "as_of"), so the edge can serve a cached copy during an outage marked
   as of block X instead of erroring.
@@ -31,7 +36,7 @@ Paths:
     /v1/address/<address-or-script-hex>
         {"target", "script", "height", "chainwork", "seeds",
          "settled_seeds", "sats", "latent_sats", "utxo_count",
-         "utxos": [...], "truncated", "as_of"}
+         "cut_off", "limit", "utxos": [...], "truncated", "as_of"}
 
         "seeds" is the latent valuation seeds = floor(A_0*N/(W*L)) of
         spec getlatent, the orchids still to be claimed; "settled_seeds"
@@ -60,6 +65,7 @@ if __package__ in (None, ""):
 from claimstones.bitcoin import base58
 from claimstones.bitcoin.bech32 import HRP, Bech32Error, address_to_script
 from claimstones.lineage.walker import Rpc, RpcError
+from claimstones.wallet.land import CLAIM_BATCH
 
 DEFAULT_PORT = 7333
 
@@ -106,7 +112,7 @@ def parse_target(target: str, chain: str = "main") -> bytes:
                     "or script hex")
 
 
-def make_handler(rpc: Rpc, max_utxos: int):
+def make_handler(rpc: Rpc, max_utxos: int, batch: int = CLAIM_BATCH):
     # The index's chain, asked once: it never changes under a running
     # index (the daemon refuses a node on another chain).
     chain: list[str] = []
@@ -120,7 +126,7 @@ def make_handler(rpc: Rpc, max_utxos: int):
         """The ledger's balances by outpoint, None on a birth-only index
         (-5 there: no ledger half, which is not a zero)."""
         try:
-            out = rpc("getorchidbalance", script_hex)
+            out = rpc("getorchidbalance", script_hex, batch)
         except RpcError as e:
             if e.code == -5:
                 return None
@@ -168,8 +174,11 @@ def make_handler(rpc: Rpc, max_utxos: int):
 
         def _address(self, target: str):
             script = parse_target(target, index_chain())
-            out = rpc("getlatent", script.hex())
+            # the first `batch` outputs only: a lookup costs the same
+            # whatever the address holds (gateway.md §Answers)
+            out = rpc("getlatent", script.hex(), batch)
             utxos = out.get("utxos", [])
+            utxo_count = out.get("utxo_count", len(utxos))
             balances = settled(script.hex())
             if balances is not None:
                 for u in utxos:
@@ -184,7 +193,9 @@ def make_handler(rpc: Rpc, max_utxos: int):
                                   else sum(balances.values())),
                 "sats": sum(u["sats"] for u in utxos),
                 "latent_sats": sum(u["latent_sats"] for u in utxos),
-                "utxo_count": len(utxos),
+                "utxo_count": utxo_count,
+                "cut_off": utxo_count > len(utxos),
+                "limit": batch,
                 "utxos": utxos[:max_utxos],
                 "truncated": len(utxos) > max_utxos,
                 "as_of": int(time.time()),
@@ -212,8 +223,7 @@ def main() -> int:
                          "edge proxy's network on deployment)")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--max-utxos", type=int, default=100,
-                    help="UTXO rows per answer; totals stay exact "
-                         "(default %(default)s)")
+                    help="UTXO rows per answer (default %(default)s)")
     args = ap.parse_args()
 
     # Start even if the cookie is not there yet (backend may be booting

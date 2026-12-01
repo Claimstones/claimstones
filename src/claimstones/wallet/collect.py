@@ -25,7 +25,7 @@ from claimstones.bitcoin.descriptors import CheckInputError, parse_line
 from claimstones.bitcoin.psbt import Psbt
 from claimstones.bitcoin.txparse import TxOut
 from claimstones.wallet.land import (
-    CollectSummary, FundingInput, TemplateError, build_collect,
+    CLAIM_BATCH, CollectSummary, FundingInput, TemplateError, build_collect,
 )
 from claimstones.wallet.rpc import NO_NODE, IndexerRpc, WalletRpcError
 
@@ -39,14 +39,26 @@ class CollectPlan:
     latent_sats: int
     seeds: int | None           # est. orchids to be landed; None without a node
     valued_at_height: int | None
+    # Every output on the address, of which the plan spends the first
+    # CLAIM_BATCH; None without a node (the count rides on getlatent).
+    utxo_count: int | None = None
+
+    @property
+    def cut_off(self) -> bool:
+        """The address holds more outputs than this claim spends: claim
+        again, after this one confirms, for the next ones."""
+        return (self.utxo_count is not None
+                and self.utxo_count > len(self.summary.inputs))
 
 
 def plan_collect(orchids_script: bytes, funding_address: str,
                  rpc: IndexerRpc, fee_rate: float,
                  network: str | None = "main") -> CollectPlan:
-    """Spends every coin on the address: no cap, so nothing is left
-    unclaimed. Past the size nodes relay, build_collect refuses
-    (spec/land-psbt.md §Refusals), before any valuation is asked."""
+    """Spends the first CLAIM_BATCH outputs of the address in outpoint
+    order, which is all of them for nearly every address; a larger one
+    is claimed in batches, the next outputs being first once these are
+    spent (spec/land-psbt.md §Batches). The plan says when it stopped
+    short (`cut_off`, `utxo_count`)."""
     try:
         branches = parse_line(funding_address, network)
     except CheckInputError as e:
@@ -58,7 +70,7 @@ def plan_collect(orchids_script: bytes, funding_address: str,
     derived = branches[0].derive(0)
     script_hex = derived.script.hex()
 
-    utxos = rpc.getaddressutxos(script_hex)
+    utxos = rpc.getaddressutxos(script_hex, CLAIM_BATCH)
     if not utxos:
         raise TemplateError(f"no UTXOs on {funding_address}")
     inputs = [FundingInput(bytes.fromhex(u["txid"])[::-1], u["vout"],
@@ -69,9 +81,11 @@ def plan_collect(orchids_script: bytes, funding_address: str,
 
     seeds = None
     valued_at = None
+    utxo_count = None
     try:
-        latent = rpc.getlatent(script_hex)
+        latent = rpc.getlatent(script_hex, CLAIM_BATCH)
         valued_at = latent["valued_at_height"]
+        utxo_count = latent.get("utxo_count")
         spent = {(u["txid"], u["vout"]) for u in utxos}
         seeds = sum(u["seeds"] for u in latent["utxos"]
                     if (u["txid"], u["vout"]) in spent)
@@ -79,4 +93,5 @@ def plan_collect(orchids_script: bytes, funding_address: str,
         if e.code != NO_NODE:
             raise
     return CollectPlan(psbt, summary, funding_address, orchids_script,
-                       sum(u["latent_sats"] for u in utxos), seeds, valued_at)
+                       sum(u["latent_sats"] for u in utxos), seeds, valued_at,
+                       utxo_count)

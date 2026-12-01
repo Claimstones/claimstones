@@ -11,9 +11,9 @@ committed block and never block the writer) and answers lookups:
 
     getindexinfo                     the index's height and counters
     getbirthruns <txid> <vout>       one outpoint's (height, sats) runs
-    getaddressutxos <addr|script>    every unspent output on a script
-    getlatent <addr|script|outpoint> runs valued in seeds at the node tip
-    getorchidbalance <addr|script|outpoint>  settled seeds, the ledger half
+    getaddressutxos <addr|script> [limit]    unspent outputs on a script
+    getlatent <addr|script|outpoint> [limit] runs valued in seeds at the tip
+    getorchidbalance <addr|script|outpoint> [limit]  settled seeds, the ledger
     sendrawtransaction <hex>         relay through the node
     getfeerate [blocks]              median fee rate of the last blocks
     help
@@ -127,6 +127,17 @@ def _parse_outpoint(txid: str, vout) -> tuple[bytes, int]:
     return raw[::-1], vout          # display order -> internal digest order
 
 
+def _parse_limit(limit) -> Optional[int]:
+    """The optional "first N outputs" parameter (indexer-rpc.md, The
+    first N outputs): absent, or a whole number from 1."""
+    if limit is None:
+        return None
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise RpcFault(INVALID_PARAMS, "limit must be a whole number, "
+                       "1 or more")
+    return limit
+
+
 def _parse_script(target: str) -> bytes:
     """An address (any bech32/bech32m HRP) or a scriptPubKey in hex."""
     if not isinstance(target, str) or not target:
@@ -228,18 +239,24 @@ class IndexQueries:
             raise RpcFault(NOT_FOUND, f"no unspent output {txid}:{vout}")
         return {"txid": txid, "vout": vout, **_runs_out(runs)}
 
-    def getaddressutxos(self, target: str) -> list[dict]:
+    def getaddressutxos(self, target: str, limit=None) -> list[dict]:
+        """Every unspent output of the script, or with `limit` the first
+        `limit` in outpoint order: never more reads than that."""
         script = _parse_script(target)
+        limit = _parse_limit(limit)
         return [{"txid": txid[::-1].hex(), "vout": vout, **_runs_out(runs)}
-                for txid, vout, runs in self.store.by_script(script)]
+                for txid, vout, runs in self.store.by_script(script, limit)]
 
     # --- the ledger half ---
 
-    def getorchidbalance(self, target) -> dict:
+    def getorchidbalance(self, target, limit=None) -> dict:
         """Settled orchid balances in seeds (docs/spec/indexer-rpc.md):
         every unspent output of the script that holds a nonzero balance,
         and their sum. target: an address/script string, or
-        {"txid":..., "vout":...} for one outpoint."""
+        {"txid":..., "vout":...} for one outpoint. With `limit`: the
+        balances among the script's first `limit` outputs only, the same
+        cut as getaddressutxos."""
+        limit = _parse_limit(limit)
         if not self.store.has_ledger:
             raise RpcFault(NOT_FOUND, "this index has no ledger half yet: "
                            "the fused daemon has not run on it "
@@ -253,7 +270,8 @@ class IndexQueries:
             seeds = self.store.get_balance(key_txid, key_vout)
             rows = [(key_txid, key_vout, seeds)] if seeds else []
         else:
-            rows = self.store.balances_by_script(_parse_script(target))
+            rows = self.store.balances_by_script(_parse_script(target),
+                                                 limit)
         return {
             "height": self.store.last_height(),
             "seeds": sum(seeds for _, _, seeds in rows),
@@ -284,14 +302,23 @@ class IndexQueries:
         except RpcError as e:
             raise RpcFault(NODE_ERROR, f"node refused {method}: {e}")
 
-    def getlatent(self, target) -> dict:
-        """target: an address/script string, or {"txid":..., "vout":...}."""
+    def getlatent(self, target, limit=None) -> dict:
+        """target: an address/script string, or {"txid":..., "vout":...}.
+        With `limit` only the script's first `limit` outputs are read and
+        valued; `utxo_count` is always the script's whole count (it costs
+        no reads) and `cut_off` says outputs were left out."""
         node = self._require_node("getlatent")
+        limit = _parse_limit(limit)
         if isinstance(target, dict):
             txid, vout = target.get("txid", ""), target.get("vout", -1)
             utxos = [self.getbirthruns(txid, vout)]
+            utxo_count = 1
         else:
-            utxos = self.getaddressutxos(target)
+            utxos = self.getaddressutxos(target, limit)
+            # counted in its own read: a block landing between the two
+            # can only move the count, never below what was listed
+            utxo_count = max(len(utxos), self.store.count_by_script(
+                _parse_script(target)))
         info = self._node_call_raw("getblockchaininfo")
         chainwork = int(info["chainwork"], 16)
         table = self._work_table(info["blocks"])
@@ -308,6 +335,8 @@ class IndexQueries:
             "valued_at_height": info["blocks"],
             "chainwork": info["chainwork"],
             "seeds": seeds_from_work(total_scaled, chainwork),
+            "utxo_count": utxo_count,
+            "cut_off": utxo_count > len(utxos),
             "utxos": utxos,
         }
 
@@ -353,9 +382,9 @@ class IndexQueries:
         return [
             "getindexinfo",
             "getbirthruns <txid> <vout>",
-            "getaddressutxos <address|script_hex>",
-            "getlatent <address|script_hex|{txid,vout}>",
-            "getorchidbalance <address|script_hex|{txid,vout}>",
+            "getaddressutxos <address|script_hex> [limit]",
+            "getlatent <address|script_hex|{txid,vout}> [limit]",
+            "getorchidbalance <address|script_hex|{txid,vout}> [limit]",
             "sendrawtransaction <hex>",
             "getfeerate [blocks]",
             "help",

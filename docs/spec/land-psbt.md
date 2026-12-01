@@ -54,6 +54,7 @@ at most a fifth of the input sats.
  "summary": {"inputs": 3, "input_sats": 150000, "carrier_sats": 330,
              "return_sats": 148870, "fee_sats": 800, "fee_rate": 4,
              "seeds": 101, "height": 981234,
+             "utxo_count": 3, "cut_off": false,
              "orchids_to_coins": 0, "orchids_to_latent_sats": 0},
  "as_of": 1794834651}
 ```
@@ -69,11 +70,12 @@ wants them (hardware signers insist for segwit v0 since the 2020
 fee-attack fix; Core's `walletprocesspsbt` fills them in, Sparrow is
 expected to: confirmed or refuted by the signing matrix, test round
 4). Taproot needs nothing more, its signature commits to every input
-amount. The transaction spends every UTXO on the funding address
-(no input cap since 2026-11-28: a cap left orchids unclaimed and needed
-explaining), so `inputs` is the address's UTXO count and `seeds` covers
-all of them. `orchids_to_coins` and
-`orchids_to_latent_sats` are what the orchid address already holds:
+amount. The transaction spends every UTXO on the funding address, up
+to 550 (§Batches): `inputs` is how many it spends and `seeds` covers
+those; `utxo_count` is how many the address has, and `cut_off` is true
+when that is more. `orchids_to_coins` and
+`orchids_to_latent_sats` are what the orchid address already holds
+(among its first 550 outputs: enough for a warning):
 unclaimed bitcoin there means a wallet that spends from it, or an
 address that is not the claimer's (the signet trial sent a claim to
 a faucet's address, copied from its payout, and the faucet swept the
@@ -86,6 +88,32 @@ fee plus 330 sats, nothing more. Fee guidance is inherited from
 fee" (RBF) in the signing wallet rebuilds the transaction and drops
 the envelope.
 
+## Batches
+
+One claim spends at most 550 outputs (`CLAIM_BATCH` in
+`wallet/land.py`, decided 2026-12-01). An address with more is claimed
+in batches: the builder takes the first 550 in the index's outpoint
+order (Spec 6 §The first N outputs), the answer says so (`cut_off`,
+`utxo_count`), and when that claim has confirmed the next lookup and
+the next claim start at the outputs that follow. The lookup (Spec 7)
+reads and values the same 550, so what the page shows is what the claim
+spends.
+
+- Why a number at all: a transaction above 100 000 vB is not relayed,
+  and a lookup that reads every output of a large address takes
+  minutes. Before this, 6 221 addresses could not be claimed at all.
+- Why 550 for every address type: it is what fits the largest input, a
+  legacy one signed with an uncompressed key (up to 181 vB). The
+  builder cannot see the key behind an address, so one number that
+  always holds is simpler to explain than one per type.
+- Every output in the batch is spent, also one with nothing left to
+  claim, such as an earlier claim's return output: the batch stays the
+  index's first 550 whatever they hold, and every claim leaves the
+  address with fewer outputs.
+- Which outputs come first is decided by outpoint order, never by
+  size. A batch of very small outputs may not cover its own fee, and
+  the builder then refuses with the arithmetic (§Refusals).
+
 ## Refusals
 
 - Tip below `ACTIVATION_HEIGHT`, or `ACTIVATION_HEIGHT` unset: refuse.
@@ -94,8 +122,9 @@ the envelope.
 - More UTXOs than one transaction can carry: a transaction above
   100 000 vB (Core's `MAX_STANDARD_TX_WEIGHT`) is not relayed, so the
   template refuses past it — about 1 450 segwit or 1 700 taproot UTXOs.
-  The check is in the shared template code (`wallet/land.py`), so the
-  CLI wallet refuses the same way, and it runs before any valuation.
+  The check is in the shared template code (`wallet/land.py`). The
+  builder never reaches it, since it gives the template at most 550
+  UTXOs (§Batches); the CLI wallet's claim of its own address can.
 - A legacy funding address (`1…`, `m…`, `n…`): its signer always needs
   the previous transactions, which the service cannot supply (above).
   The message says to move the bitcoin to a segwit or taproot address

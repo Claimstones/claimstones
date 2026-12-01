@@ -182,11 +182,45 @@ def test_getlatent_matches_walker_arithmetic(served):
         work_scaled(Counter({100: 5_000, 170: 2_500}), table), chainwork)
 
 
+def test_first_n_outputs_of_a_script(served):
+    """indexer-rpc.md, The first N outputs: with a limit only the first N
+    outputs in outpoint order are read and valued, and the reply says how
+    many the script has."""
+    a0 = (TXID_A[::-1].hex(), 0)            # TXID_A sorts before TXID_B
+    listed = rpc(served, "getaddressutxos", SCRIPT_A.hex(), 1)["result"]
+    assert [(u["txid"], u["vout"]) for u in listed] == [a0]
+
+    r = rpc(served, "getlatent", SCRIPT_A.hex(), 1)["result"]
+    assert [(u["txid"], u["vout"]) for u in r["utxos"]] == [a0]
+    assert (r["utxo_count"], r["cut_off"]) == (2, True)
+    table = WorkTable(fake_node, NbitsCache(None), TIP)
+    assert r["seeds"] == seeds_from_work(
+        work_scaled(Counter({100: 5_000, 170: 2_500}), table),
+        int(CHAINWORK_HEX, 16))             # the first output's runs only
+
+    whole = rpc(served, "getlatent", SCRIPT_A.hex())["result"]
+    assert (whole["utxo_count"], whole["cut_off"]) == (2, False)
+    roomy = rpc(served, "getlatent", SCRIPT_A.hex(), 550)["result"]
+    assert (len(roomy["utxos"]), roomy["cut_off"]) == (2, False)
+
+    # balances: among the first N outputs, and TXID_B:3 is the second
+    assert rpc(served, "getorchidbalance", SCRIPT_A.hex(), 1)["result"][
+        "seeds"] == 0
+    assert rpc(served, "getorchidbalance", SCRIPT_A.hex(), 2)["result"][
+        "seeds"] == 5
+
+    for bad in (0, -1, "5", True, 1.5):
+        for method in ("getaddressutxos", "getlatent", "getorchidbalance"):
+            assert rpc(served, method, SCRIPT_A.hex(), bad)["error"][
+                "code"] == -32602
+
+
 def test_getlatent_single_outpoint(served):
     r = rpc(served, "getlatent",
             {"txid": TXID_B[::-1].hex(), "vout": 3})["result"]
     assert len(r["utxos"]) == 1
     assert r["utxos"][0]["sats"] == 42
+    assert (r["utxo_count"], r["cut_off"]) == (1, False)
 
 
 def test_sendrawtransaction_passthrough(served):

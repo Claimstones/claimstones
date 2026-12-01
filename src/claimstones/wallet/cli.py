@@ -393,6 +393,10 @@ def print_collect_plan(plan: CollectPlan, out=STDOUT) -> None:
     w = out.write
     s = plan.summary
     w(f"\n{_RULE}\nOn address {plan.funding_address}:\n")
+    if plan.cut_off:
+        w(f"this claim spends the first {len(s.inputs):,} of the"
+          f" {plan.utxo_count:,} UTXOs on the address; when it has"
+          " confirmed, claim again for the next ones\n")
     w(f"{s.input_sats:,} sats in, {plan.latent_sats:,} of them unclaimed\n")
     if plan.seeds is not None:
         w(f"est. orchids to be landed: {orchids(plan.seeds)} (valued at"

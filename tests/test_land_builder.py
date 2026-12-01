@@ -1,6 +1,6 @@
 """The land builder (indexer/land_builder.py, Spec 8): the refusals it
-adds in front of plan_collect, the answer's shape, no input cap, and
-the HTTP surface. The indexer is a fake; the template and its
+adds in front of plan_collect, the answer's shape, the batch of a big
+address, and the HTTP surface. The indexer is a fake; the template and its
 verification are the wallet's own code, checked again here on the
 returned PSBT."""
 
@@ -16,7 +16,8 @@ from http.server import ThreadingHTTPServer
 from claimstones.bitcoin.psbt import Psbt
 from claimstones.indexer.land_builder import (MAX_BODY, Refused, Unavailable,
                                               build, make_handler)
-from claimstones.wallet.land import CARRIER_SATS, CollectSummary, verify_collect
+from claimstones.wallet.land import (CARRIER_SATS, CLAIM_BATCH,
+                                     CollectSummary, verify_collect)
 from claimstones.bitcoin.descriptors import parse_line
 from claimstones.wallet.keys import WalletKey
 from claimstones.wallet.rpc import RpcUnreachable
@@ -40,14 +41,16 @@ class FakeRpc:
     def __init__(self, coins: dict[str, list[dict]]):
         self.coins = coins
 
-    def getaddressutxos(self, script_hex: str) -> list[dict]:
-        return [dict(u) for u in self.coins.get(script_hex, [])]
+    def getaddressutxos(self, script_hex: str, limit=None) -> list[dict]:
+        return [dict(u) for u in self.coins.get(script_hex, [])[:limit]]
 
-    def getlatent(self, script_hex: str) -> dict:
-        utxos = [dict(u, seeds=u["latent_sats"] // 10)
-                 for u in self.coins.get(script_hex, [])]
+    def getlatent(self, script_hex: str, limit=None) -> dict:
+        coins = self.coins.get(script_hex, [])
+        utxos = [dict(u, seeds=u["latent_sats"] // 10) for u in coins[:limit]]
         return {"valued_at_height": 980_100,
-                "seeds": sum(u["seeds"] for u in utxos), "utxos": utxos}
+                "seeds": sum(u["seeds"] for u in utxos),
+                "utxo_count": len(coins), "cut_off": len(coins) > len(utxos),
+                "utxos": utxos}
 
 ORCHIDS = KEY.address("main")
 LEGACY = "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2"
@@ -120,21 +123,35 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(rpc.fee_calls, 0)
         self.assertEqual(out["summary"]["fee_rate"], 7)
 
-    def test_spends_every_coin(self):
-        # no input cap (was 50 until 2026-11-28): 60 coins, all spent
+    def test_spends_every_coin_up_to_the_batch(self):
+        # the 50 cap went 2026-11-28; an ordinary address is spent whole
         coins = [utxo(n, 10_000) for n in range(1, 61)]
         s = build(rpc_with(*coins), req())["summary"]
         self.assertEqual((s["inputs"], s["input_sats"]), (60, 600_000))
         self.assertEqual(s["seeds"], 60_000)
-        self.assertNotIn("capped", s)
-        self.assertNotIn("utxo_count", s)
+        self.assertEqual((s["utxo_count"], s["cut_off"]), (60, False))
 
-    def test_above_relay_size_refused_before_valuing(self):
+    def test_a_big_address_gets_its_first_batch(self):
+        # 2 000 outputs were refused as too large for one transaction;
+        # now the first CLAIM_BATCH are claimed and the answer says so
         coins = [utxo(n, 100_000) for n in range(1, 2001)]
-        rpc = rpc_with(*coins)
-        rpc.getlatent = None            # must not be reached
-        with self.assertRaisesRegex(Refused, "too many UTXOs"):
-            build(rpc, req())
+        out = build(rpc_with(*coins), req())
+        s = out["summary"]
+        self.assertEqual((s["inputs"], s["input_sats"]),
+                         (CLAIM_BATCH, CLAIM_BATCH * 100_000))
+        self.assertEqual(s["seeds"], CLAIM_BATCH * 10_000)
+        self.assertEqual((s["utxo_count"], s["cut_off"]), (2000, True))
+        psbt = Psbt.from_base64(out["psbt"])
+        self.assertEqual(
+            [(i.prev_txid[::-1].hex(), i.prev_vout) for i in psbt.tx.inputs],
+            [(u["txid"], u["vout"]) for u in coins[:CLAIM_BATCH]])
+
+    def test_the_orchid_address_lookup_is_bounded_too(self):
+        rpc = rpc_with(utxo(1, 50_000))
+        rpc.coins[KEY.script.hex()] = [utxo(n, 1_000)
+                                       for n in range(10, 10 + 3_000)]
+        s = build(rpc, req())["summary"]
+        self.assertEqual(s["orchids_to_coins"], CLAIM_BATCH)
 
     def test_refusals(self):
         coin = utxo(1, 50_000)

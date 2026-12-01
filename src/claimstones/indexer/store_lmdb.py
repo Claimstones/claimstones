@@ -423,24 +423,55 @@ class LmdbBirthStore:
                 txn.abort()
         return decode_runs(_unrow(value)[1]) if value is not None else None
 
-    def by_script(self, script: bytes) -> list[tuple[bytes, int, list[Run]]]:
-        """The address table lookup: every unspent output locked by `script`."""
+    def _outpoints(self, txn, script: bytes,
+                   limit: Optional[int]) -> list[tuple[bytes, int]]:
+        """The outpoints locked by `script` in outpoint order (txid, then
+        vout: the addr table's own order), the first `limit` of them when
+        one is given. Committed rows and the hot window are merged before
+        the cut, so every reader cuts at the same place and, once the
+        first N are spent, the next N are first. With a limit the walk
+        stops after `limit` table entries: the cost of an address is
+        bounded whatever it holds."""
+        keys = []
+        cur = txn.cursor(db=self.d_addr)
+        if cur.set_key(hashlib.sha256(script).digest()):
+            for key in cur.iternext_dup():
+                if limit is not None and len(keys) >= limit:
+                    break
+                keys.append((bytes(key[:32]), int.from_bytes(key[32:], "big")))
+        keys += [k for k, v in self.hot.items() if v[0] == script]
+        keys.sort()
+        return keys if limit is None else keys[:limit]
+
+    def by_script(self, script: bytes, limit: Optional[int] = None
+                  ) -> list[tuple[bytes, int, list[Run]]]:
+        """The address table lookup: every unspent output locked by
+        `script`, or the first `limit` in outpoint order (_outpoints)."""
         rows = []
         txn = self._read()
         try:
-            cur = txn.cursor(db=self.d_addr)
-            if cur.set_key(hashlib.sha256(script).digest()):
-                for key in cur.iternext_dup():
-                    value = txn.get(key, db=self.d_utxo)
-                    rows.append((key[:32], int.from_bytes(key[32:], "big"),
-                                 _unrow(value)[1]))
+            for txid, vout in self._outpoints(txn, script, limit):
+                hot = self.hot.get((txid, vout))
+                data = hot[1] if hot is not None else _unrow(
+                    txn.get(_ukey(txid, vout), db=self.d_utxo))[1]
+                rows.append((txid, vout, decode_runs(data)))
         finally:
             if txn is not self.txn:
                 txn.abort()
-        rows += [(k[0], k[1], v[1]) for k, v in self.hot.items()
-                 if v[0] == script]
-        return [(txid, vout, decode_runs(data))
-                for txid, vout, data in sorted(rows)]
+        return rows
+
+    def count_by_script(self, script: bytes) -> int:
+        """How many unspent outputs `script` locks, without reading them:
+        the addr table's duplicate count plus the hot window's."""
+        txn = self._read()
+        try:
+            cur = txn.cursor(db=self.d_addr)
+            n = cur.count() if cur.set_key(
+                hashlib.sha256(script).digest()) else 0
+        finally:
+            if txn is not self.txn:
+                txn.abort()
+        return n + sum(1 for v in self.hot.values() if v[0] == script)
 
     # --- the ledger half: balances ---
 
@@ -458,27 +489,28 @@ class LmdbBirthStore:
             if txn is not self.txn:
                 txn.abort()
 
-    def balances_by_script(self, script: bytes) -> list[tuple[bytes, int, int]]:
+    def balances_by_script(self, script: bytes, limit: Optional[int] = None
+                           ) -> list[tuple[bytes, int, int]]:
         """(txid, vout, seeds) for every unspent output locked by `script`
-        that holds a nonzero balance -- what getorchidbalance serves."""
+        that holds a nonzero balance -- what getorchidbalance serves.
+        With a limit: among the first `limit` outpoints of the script,
+        the same cut as by_script, not the first `limit` balances."""
         if self.d_bal is None:
             return []
         rows = []
         txn = self._read()
         try:
-            cur = txn.cursor(db=self.d_addr)
-            if cur.set_key(hashlib.sha256(script).digest()):
-                for key in cur.iternext_dup():
-                    seeds = _seeds(txn.get(key, db=self.d_bal))
-                    if seeds:
-                        rows.append((key[:32], int.from_bytes(key[32:], "big"),
-                                     seeds))
+            for txid, vout in self._outpoints(txn, script, limit):
+                if (txid, vout) in self.hot:
+                    seeds = self.hot_bal.get((txid, vout), 0)
+                else:
+                    seeds = _seeds(txn.get(_ukey(txid, vout), db=self.d_bal))
+                if seeds:
+                    rows.append((txid, vout, seeds))
         finally:
             if txn is not self.txn:
                 txn.abort()
-        rows += [(k[0], k[1], self.hot_bal[k]) for k, v in self.hot.items()
-                 if v[0] == script and k in self.hot_bal]
-        return sorted(rows)
+        return rows
 
     def iter_balances(self):
         """Every committed (txid, vout, seeds) in key order -- the ledger
