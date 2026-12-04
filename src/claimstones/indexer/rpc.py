@@ -65,6 +65,7 @@ from claimstones.lineage.walker import (RETARGET_PERIOD, Rpc, RpcError,
                                         resolve_rpc_cookie_path,
                                         seeds_from_work, work_scaled)
 from claimstones.protocol.codec import activation_height
+from claimstones.rpc_cookie import write_default_copy
 
 DEFAULT_PORT = 7332
 
@@ -404,8 +405,10 @@ class IndexQueries:
             raise RpcFault(INVALID_PARAMS, str(e))
 
 
-def write_cookie(path: str) -> str:
-    cred = "__cookie__:" + secrets.token_hex(32)
+def write_cookie(path: str, cred: Optional[str] = None) -> str:
+    """Write the auth cookie (a new one unless cred is given)."""
+    if cred is None:
+        cred = "__cookie__:" + secrets.token_hex(32)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="ascii") as f:
         f.write(cred)
@@ -473,7 +476,9 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--cookie-file", default=None,
                     help="where to write the auth cookie "
-                         "(default: rpc.cookie beside the db)")
+                         "(default: rpc.cookie beside the db; a copy "
+                         "always goes to ~/.claimstones for the "
+                         "network's port)")
     ap.add_argument("--no-auth", action="store_true",
                     help="serve without authentication (localhost tests)")
     ap.add_argument("--node-url", default=None,
@@ -504,6 +509,14 @@ def main() -> int:
         cookie_path = args.cookie_file or os.path.join(beside, "rpc.cookie")
         credential = write_cookie(cookie_path)
         print(f"auth cookie written to {cookie_path}", flush=True)
+        # The per-user copy the wallets find without a flag.
+        try:
+            copy = write_default_copy(args.port, credential)
+        except OSError as e:
+            print(f"no per-user cookie copy: {e}", flush=True)
+        else:
+            if copy:
+                print(f"auth cookie copied to {copy}", flush=True)
 
     server = make_server(queries, args.bind, args.port, credential)
     print(f"indexer rpc: serving {args.db} (h={store.last_height()}) "

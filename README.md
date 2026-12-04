@@ -58,8 +58,8 @@ Building the birth index from genesis takes a Bitcoin Core node's `blocks/blk*.d
 python -m claimstones.indexer.cs_indexer --rpc-cookie <datadir>/.cookie --db <path>/birth.lmdb
 python -m claimstones.indexer.rpc --db <path>/birth.lmdb \
     --node-url http://127.0.0.1:8332 --node-cookie <datadir>/.cookie
-claimstones-cli -rpccookie <path>/rpc.cookie getindexinfo
-claimstones-cli -rpccookie <path>/rpc.cookie getlatent bc1p...
+claimstones-cli getindexinfo
+claimstones-cli getlatent bc1p...
 ```
 
 Instead of building from genesis, an indexer can start from the published land-free snapshot at height 975 433 (~143 GiB, https://claimstones.org/snapshot/birth-landfree-975433/data.mdb) and let the tip daemon replay the blocks since; `docs/birth-index-check.md` §Starting from the published snapshot gives its hashes and how to check it against your own node first.

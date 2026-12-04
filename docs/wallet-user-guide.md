@@ -31,15 +31,15 @@ machine at `http://127.0.0.1:7332`.
 
 A worked example, everything on one machine, from the repository
 folder. The server serves the birth index and writes its auth cookie
-`rpc.cookie` beside the index by default; the wallet reads that same
-file, and the default URL already matches, so only the cookie needs
-pointing:
+`rpc.cookie` beside the index, with a copy in `~/.claimstones` that
+the wallet finds on its own; the default URL already matches too, so
+the wallet needs no flags:
 
 ```
 cd claimstones
 python -m claimstones.indexer.rpc --db <path>/birth.lmdb ^
     --node-url http://127.0.0.1:8332 --node-cookie <bitcoin datadir>/.cookie
-claimstones-wallet -rpccookie <path>/rpc.cookie
+claimstones-wallet
 ```
 
 (`^` continues a line on Windows; use `\` on Linux. Without the
@@ -49,7 +49,7 @@ cannot work out their orchids at the tip or relay transactions.)
 | flag | meaning |
 |---|---|
 | `-rpcurl` | the server to ask (default `http://127.0.0.1:7332`) |
-| `-rpccookie` | the server's `rpc.cookie` file, for a server on this machine |
+| `-rpccookie` | the server's `rpc.cookie` file, for a server on this machine (default: the copy the server writes to `~/.claimstones`) |
 | `-rpcuser` / `-rpcpassword` | fixed credentials, for a remote server |
 | `-network` | `main`, `test`, `signet` or `regtest` (default `main`) |
 | `-wallet` | the wallet file (default `~/.claimstones/wallet.code`) |

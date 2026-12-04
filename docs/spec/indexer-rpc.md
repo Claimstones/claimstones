@@ -11,7 +11,7 @@ A wallet without its own Bitcoin node uses this API for its view — discovery, 
 ## Transport
 
 - `POST /` with `{"method": "...", "params": [...], "id": any}`; the reply is `{"result": ..., "error": null, "id"}` or `{"result": null, "error": {"code", "message"}, "id"}`. Error messages name the call and the reason in plain words a wallet can show; no silent fallbacks.
-- **Auth**: on start the server writes `rpc.cookie` beside the database — `__cookie__:<64 hex>`, bitcoind's convention — and requires it as HTTP Basic credentials (`--no-auth` for localhost experiments). The cookie is rotated on every start.
+- **Auth**: on start the server writes `rpc.cookie` beside the database — `__cookie__:<64 hex>`, bitcoind's convention — and requires it as HTTP Basic credentials (`--no-auth` for localhost experiments). The cookie is rotated on every start. It also writes a copy to a fixed per-user place, as bitcoind keeps `.cookie` in its datadir: `~/.claimstones/rpc.cookie` on the mainnet port, `~/.claimstones/<testnet|signet|regtest>/rpc.cookie` on the others (no copy on a port outside the table below). Clients on the same machine read that copy when given no credentials (decided 2026-12-04).
 - **Port**: one digit off the node it serves beside, per network as Core does (decided 2026-11-12) — main **7332** (node 8332), testnet **17332** (18332), signet **37332** (38332), regtest **17443** (18443). The default is the mainnet port; the others are `--port`.
 - The host node (`--node-url` + its auth) is optional: without it, `getlatent`, `sendrawtransaction` and `getfeerate` answer with an error naming the missing piece and the pure index lookups still serve.
 - Seeds and sats travel as JSON numbers: a single claim is bounded by `A_0` = 3e13 seeds and sats by 2.1e15, both inside JSON's exact-integer range (2^53). Chainwork is hex. txids are in display order (reversed), as everywhere in Core's RPC.
@@ -106,7 +106,7 @@ The public gateway (`gateway.md`) and the land builder (`land-psbt.md` §Batches
 ```
 python -m claimstones.indexer.rpc --db <path>/birth.lmdb \
     --node-url http://127.0.0.1:8332 --node-cookie <datadir>/.cookie
-claimstones-cli -rpccookie <path>/rpc.cookie getindexinfo
+claimstones-cli getindexinfo
 ```
 
 `claimstones-cli` (`src/claimstones/cli/rpc_cli.py`) is bitcoin-cli for this API: one call per invocation, parameters JSON where they parse as JSON, result on stdout, errors on stderr with exit code 1.

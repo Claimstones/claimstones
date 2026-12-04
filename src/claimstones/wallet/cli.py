@@ -38,6 +38,7 @@ import time
 import getpass
 
 from claimstones.bitcoin.descriptors import CheckInputError
+from claimstones.rpc_cookie import cookie_for_url
 from claimstones.wallet.check import CheckReport, orchids, parse_orchids, run_check
 from claimstones.wallet.claim import ClaimPlan, plan_claim, sign_claim
 from claimstones.wallet.collect import CollectPlan, plan_collect
@@ -908,12 +909,14 @@ def menu(rpc: IndexerRpc, network: str, wallet_path: str) -> int:
             print(f"no such command: {choice}")
 
 
-def main(argv=None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="claimstones-wallet",
         description="the reference wallet (docs/spec/wallet-policy.md)")
     ap.add_argument("-rpcurl", default=DEFAULT_URL)
-    ap.add_argument("-rpccookie", help="the server's rpc.cookie file")
+    ap.add_argument("-rpccookie", help="the server's rpc.cookie file"
+                    " (default: the copy in ~/.claimstones a server on"
+                    " this machine writes)")
     ap.add_argument("-rpcuser")
     ap.add_argument("-rpcpassword")
     ap.add_argument("-network", default="main",
@@ -933,7 +936,11 @@ def main(argv=None) -> int:
                     help="append the session to FILE as the terminal shows"
                          " it, answers included; the wallet code and the"
                          " password are never written")
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
     if args.log is None:
         return _run(args)
 
@@ -957,11 +964,19 @@ def main(argv=None) -> int:
             log.write(f"--- exit {rc}\n")
 
 
+def make_rpc(args) -> IndexerRpc:
+    """-rpccookie, else -rpcuser, else the server's per-user copy
+    (indexer-rpc.md §Auth), else no auth."""
+    if args.rpccookie:
+        return IndexerRpc(args.rpcurl, cookie_path=args.rpccookie)
+    if args.rpcuser is not None:
+        return IndexerRpc(args.rpcurl, credential=(
+            f"{args.rpcuser}:{args.rpcpassword or ''}"))
+    return IndexerRpc(args.rpcurl, cookie_path=cookie_for_url(args.rpcurl))
+
+
 def _run(args) -> int:
-    credential = (f"{args.rpcuser}:{args.rpcpassword or ''}"
-                  if args.rpcuser is not None else None)
-    rpc = IndexerRpc(args.rpcurl, cookie_path=args.rpccookie,
-                     credential=credential)
+    rpc = make_rpc(args)
 
     if args.command == "check":
         lines = args.lines or [l.strip() for l in sys.stdin if l.strip()]

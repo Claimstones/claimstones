@@ -5,14 +5,15 @@ exit code 1. Parameters are JSON where they parse as JSON (numbers,
 objects, arrays, true/false/null) and strings otherwise, which is
 bitcoin-cli's rule too:
 
-    claimstones-cli -rpccookie D:/claimstones/rpc.cookie getindexinfo
+    claimstones-cli getindexinfo
     claimstones-cli ... getbirthruns <txid> 0
     claimstones-cli ... getaddressutxos bc1p...
     claimstones-cli ... getlatent '{"txid":"...","vout":0}'
 
-The server writes its cookie beside the database (rpc.cookie); pass it
-with -rpccookie, or -rpcuser/-rpcpassword where credentials are fixed,
-or nothing against a --no-auth server.
+The server writes its cookie beside the database (rpc.cookie) and a
+copy to ~/.claimstones (indexer-rpc.md §Auth), which is read by default
+for a server on this machine. Otherwise pass -rpccookie, or
+-rpcuser/-rpcpassword where credentials are fixed.
 """
 
 from __future__ import annotations
@@ -25,6 +26,8 @@ import sys
 import urllib.error
 import urllib.request
 
+from claimstones.rpc_cookie import cookie_for_url
+
 DEFAULT_URL = "http://127.0.0.1:7332"
 
 
@@ -36,11 +39,12 @@ def parse_param(text: str):
 
 
 def read_credential(args) -> str | None:
-    if args.rpccookie:
-        with open(args.rpccookie, encoding="ascii") as f:
-            return f.read().strip()
-    if args.rpcuser is not None:
+    if args.rpcuser is not None and not args.rpccookie:
         return f"{args.rpcuser}:{args.rpcpassword or ''}"
+    cookie = args.rpccookie or cookie_for_url(args.rpcurl)
+    if cookie:
+        with open(cookie, encoding="ascii") as f:
+            return f.read().strip()
     return None
 
 
@@ -56,7 +60,7 @@ def call(url: str, credential: str | None, method: str, params: list):
         return json.loads(resp.read())
 
 
-def main(argv=None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="claimstones-cli",
         description="call the claimstones indexer RPC "
@@ -67,7 +71,11 @@ def main(argv=None) -> int:
     ap.add_argument("-rpcpassword")
     ap.add_argument("method")
     ap.add_argument("params", nargs="*")
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
 
     try:
         credential = read_credential(args)
