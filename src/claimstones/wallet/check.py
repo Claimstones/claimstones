@@ -16,6 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from claimstones.bitcoin.descriptors import Branch, DerivedScript, parse_inputs, scan_branch
+from claimstones.wallet.batch import is_legacy_script, is_script_hash
 from claimstones.wallet.rpc import NO_NODE, IndexerRpc, WalletRpcError
 
 
@@ -27,6 +28,8 @@ class CheckUtxo:
     seeds: int | None           # est. orchids to be landed; None without a node
     source: str                 # the pasted line this coin was found under
     address: str | None         # the derived address, where one exists
+    legacy: bool = False        # P2PKH: not claimable here (land-psbt.md)
+    script_hash: bool = False   # P2WSH: not claimable here either
 
 
 @dataclass(frozen=True)
@@ -81,7 +84,9 @@ def run_check(lines: list[str], rpc: IndexerRpc,
             seen.add(outpoint)
             rows.append(CheckUtxo(outpoint, u["sats"], u["latent_sats"],
                                   seeds_by_outpoint.get(outpoint),
-                                  branch.source, derived.address))
+                                  branch.source, derived.address,
+                                  is_legacy_script(derived.script),
+                                  is_script_hash(derived.script)))
 
     valued = [r.seeds for r in rows if r.seeds is not None]
     return CheckReport(

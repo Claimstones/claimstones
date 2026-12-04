@@ -12,6 +12,7 @@ import unittest
 from claimstones.bitcoin.descriptors import parse_line
 from claimstones.bitcoin.psbt import Psbt
 from claimstones.wallet.cli import do_collect
+from claimstones.wallet.batch import plan_collect_all
 from claimstones.wallet.collect import plan_collect
 from claimstones.wallet.keys import WalletKey
 from claimstones.wallet.land import CARRIER_SATS, CLAIM_BATCH, TemplateError
@@ -137,7 +138,7 @@ class CliCollectTests(unittest.TestCase):
         self.assertIn("use CPFP in your other wallet", text)
         self.assertIn("do not use Increase fee (RBF)", text)
         self.assertIn("est. orchids to be landed: 50.00", text)   # 5000 seeds
-        self.assertNotIn("claim again", text)
+        self.assertNotIn("more outputs hold", text)
         self.assertNotIn("worth", text)
         self.assertNotIn("production cost", text)
 
@@ -148,9 +149,10 @@ class CliCollectTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             self.assertEqual(do_collect(rpc, KEY, "main", FUNDING, 2.0,
                                         out_dir=folder, out=out), 0)
-        self.assertIn("this claim spends the first 550 of the 600 UTXOs",
+        self.assertIn("This claim spends the 550 outputs with the most"
+                      " unclaimed orchids.", out.getvalue())
+        self.assertIn("50 more outputs hold unclaimed orchids",
                       out.getvalue())
-        self.assertIn("claim again", out.getvalue())
 
     def test_no_node_wording(self):
         rpc = funding_rpc(utxo(1, 50_000), node=False)
@@ -163,5 +165,97 @@ class CliCollectTests(unittest.TestCase):
         self.assertNotIn("est. orchids to be landed:", out.getvalue())
 
 
+LEGACY = "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH"
+P2WSH = "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3"
+
+
+class LegacyRefusalTests(unittest.TestCase):
+    """The CLI refuses a legacy funding address before the server is
+    asked, with the way out (land-psbt.md §Refusals)."""
+
+    def test_plan_refuses_before_any_lookup(self):
+        class NoCalls:
+            def __getattr__(self, name):
+                raise AssertionError(f"asked the server: {name}")
+        with self.assertRaises(TemplateError) as e:
+            plan_collect_all(KEY.script, LEGACY, NoCalls(), 2.0)
+        text = str(e.exception)
+        self.assertIn("legacy address", text)
+        self.assertIn("send the bitcoin to a single-key segwit (bc1q...,"
+                      " 42 characters) or taproot (bc1p...) address", text)
+
+    def test_script_address_refused_before_any_lookup(self):
+        class NoCalls:
+            def __getattr__(self, name):
+                raise AssertionError(f"asked the server: {name}")
+        with self.assertRaises(TemplateError) as e:
+            plan_collect_all(KEY.script, P2WSH, NoCalls(), 2.0)
+        text = str(e.exception)
+        self.assertIn("script address", text)
+        self.assertIn("send the bitcoin to a single-key segwit (bc1q...,"
+                      " 42 characters) or taproot (bc1p...) address", text)
+
+    def test_menu_can_tell_before_the_fee_rate(self):
+        from claimstones.wallet import cli
+        self.assertIn("legacy address", cli.no_claim_refusal(LEGACY, "main"))
+        self.assertIn("script address", cli.no_claim_refusal(P2WSH, "main"))
+        self.assertIsNone(cli.no_claim_refusal(FUNDING, "main"))
+        self.assertIsNone(cli.no_claim_refusal("not an address", "main"))
+
+
+class BatchCollectTests(unittest.TestCase):
+    """The CLI's external claim (wallet/batch.py): every output read,
+    the ones with the most unclaimed orchids spent first, at most
+    `batch`; the site's plan_collect keeps outpoint order."""
+
+    def test_most_orchids_first(self):
+        rpc = funding_rpc(utxo(1, 10_000), utxo(2, 90_000),
+                          utxo(3, 50_000), utxo(4, 70_000))
+        plan = plan_collect_all(KEY.script, FUNDING, rpc, 2.0, batch=2)
+        spent = sorted(i.split(":")[1] for i in plan.summary.inputs)
+        self.assertEqual(spent, ["2", "4"])
+        self.assertEqual(plan.seeds, (90_000 + 70_000) // 10)
+        self.assertEqual((plan.left_outputs, plan.left_seeds),
+                         (2, (10_000 + 50_000) // 10))
+        self.assertEqual(plan.utxo_count, 4)
+
+    def test_reads_everything_and_skips_claimed_outputs(self):
+        coins = [utxo(n, 10_000 + n) for n in range(1, CLAIM_BATCH + 51)]
+        coins.append(utxo(9_999, 900_000, latent=0))   # a claim's return
+        rpc = funding_rpc(*coins)
+        plan = plan_collect_all(KEY.script, FUNDING, rpc, 2.0)
+        self.assertEqual(len(plan.summary.inputs), CLAIM_BATCH)
+        self.assertEqual(plan.left_outputs, 50)
+        self.assertEqual(plan.utxo_count, CLAIM_BATCH + 51)
+        # the largest 550 of the unclaimed: numbers 51..600
+        lowest = min(int(i.split(":")[1]) for i in plan.summary.inputs)
+        self.assertEqual(lowest, 51)
+
+    def test_batch_bounds(self):
+        rpc = funding_rpc(utxo(1, 50_000))
+        for bad in (0, CLAIM_BATCH + 1):
+            with self.assertRaisesRegex(TemplateError, "1 to 550 outputs"):
+                plan_collect_all(KEY.script, FUNDING, rpc, 2.0, batch=bad)
+
+    def test_without_a_node_most_unclaimed_sats_first(self):
+        rpc = funding_rpc(utxo(1, 10_000), utxo(2, 90_000), node=False)
+        plan = plan_collect_all(KEY.script, FUNDING, rpc, 2.0, batch=1)
+        self.assertEqual(plan.summary.inputs[0].split(":")[1], "2")
+        self.assertIsNone(plan.seeds)
+
+    def test_do_collect_says_what_is_left(self):
+        rpc = funding_rpc(*[utxo(n, 10_000) for n in range(1, 31)])
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(do_collect(rpc, KEY, "main", FUNDING, 2.0,
+                                        out_dir=folder, out=out,
+                                        batch=20), 0)
+        text = out.getvalue()
+        self.assertIn("This claim spends the 20 outputs with the most"
+                      " unclaimed orchids.", text)
+        self.assertIn("10 more outputs hold unclaimed orchids", text)
+
+
 if __name__ == "__main__":
     unittest.main()
+

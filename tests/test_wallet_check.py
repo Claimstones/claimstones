@@ -39,14 +39,16 @@ class FakeRpc:
     def getindexinfo(self) -> dict:
         return {"height": 972_618, "time": None}
 
-    def getlatent(self, script_hex: str) -> dict:
+    def getlatent(self, script_hex: str, limit=None) -> dict:
         if not self.node:
             raise WalletRpcError(NO_NODE, "getlatent needs the host node")
         self.latent_calls += 1
+        coins = self.coins.get(script_hex, [])
         utxos = [dict(u, seeds=u["latent_sats"] // 10)
-                 for u in self.coins.get(script_hex, [])]
+                 for u in coins[:limit]]
         return {"valued_at_height": 972_618, "chainwork": "9c",
-                "seeds": sum(u["seeds"] for u in utxos), "utxos": utxos}
+                "seeds": sum(u["seeds"] for u in utxos), "utxos": utxos,
+                "utxo_count": len(coins)}
 
 
 def zpub_scripts():
@@ -225,3 +227,84 @@ class ReportTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+LEGACY = "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH"
+P2WSH = "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3"
+
+
+class LegacyNoteTests(unittest.TestCase):
+    """A legacy address cannot be claimed from here (land-psbt.md
+    §Refusals); check says so before anyone tries."""
+
+    def report_text(self, address):
+        script = parse_line(address, "main")[0].derive(0).script.hex()
+        rpc = FakeRpc({script: [utxo(1, 50_000)]})
+        out = io.StringIO()
+        self.assertEqual(do_check(rpc, "main", [address], out=out), 0)
+        return out.getvalue()
+
+    def test_legacy_address_is_marked_with_the_way_out(self):
+        text = self.report_text(LEGACY)
+        self.assertIn(f"{LEGACY}  (legacy address)", text)
+        self.assertIn("cannot be claimed from a legacy address", text)
+        self.assertIn("send the bitcoin to a single-key segwit (bc1q...,"
+                      " 42 characters) or taproot (bc1p...) address", text)
+
+    def test_script_address_is_marked_with_the_way_out(self):
+        text = self.report_text(P2WSH)
+        self.assertIn(f"{P2WSH}  (script address)", text)
+        self.assertIn("cannot be claimed from a script address", text)
+        self.assertIn("send the bitcoin to a single-key segwit (bc1q...,"
+                      " 42 characters) or taproot (bc1p...) address", text)
+        self.assertNotIn("legacy", text)
+
+    def test_segwit_address_has_no_note(self):
+        text = self.report_text(BIP84_FIRST)
+        self.assertNotIn("legacy", text)
+        self.assertNotIn("script address", text)
+
+
+class ManyOutputsTests(unittest.TestCase):
+    """The CLI reads every output; it says how many before reading,
+    lists the most orchids first, 20 at a time, and the user can stop
+    the list and go to the summary."""
+
+    def setUp(self):
+        script = parse_line(BIP84_FIRST, "main")[0].derive(0).script.hex()
+        # 600 coins, coin n with n * 100 sats: the largest is number 600
+        coins = [{"txid": f"{n:064x}", "vout": 0, "runs": [[100, n * 100]],
+                  "sats": n * 100, "latent_sats": n * 100}
+                 for n in range(1, 601)]
+        self.rpc = FakeRpc({script: coins})
+
+    def rows(self, text):
+        return [l for l in text.splitlines()
+                if l.startswith("    ") and " unclaimed" in l]
+
+    def test_count_first_then_sorted(self):
+        out = io.StringIO()
+        do_check(self.rpc, "main", [BIP84_FIRST], out=out)
+        text = out.getvalue()
+        self.assertIn(f"{BIP84_FIRST}: 600 outputs, reading them all", text)
+        self.assertLess(text.index("reading them all"),
+                        text.index(" unclaimed"))
+        rows = self.rows(text)
+        self.assertEqual(len(rows), 600)               # no pager: all rows
+        self.assertIn("60,000 sats", rows[0])           # the largest first
+        self.assertIn("100 sats", rows[-1])
+        self.assertIn("a claim spends at most 550 outputs", text)
+
+    def test_pager_stops_at_the_summary(self):
+        asked = []
+
+        def more(shown, total):
+            asked.append((shown, total))
+            return len(asked) < 2                       # Enter once, then q
+        out = io.StringIO()
+        do_check(self.rpc, "main", [BIP84_FIRST], out=out, more=more)
+        text = out.getvalue()
+        self.assertEqual(len(self.rows(text)), 40)
+        self.assertEqual(asked, [(20, 600), (40, 600)])
+        self.assertIn("560 more rows not shown", text)
+        self.assertRegex(text, r"total satoshis +18,030,000\n")   # all 600

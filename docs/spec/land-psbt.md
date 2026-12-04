@@ -113,6 +113,13 @@ spends.
 - Which outputs come first is decided by outpoint order, never by
   size. A batch of very small outputs may not cover its own fee, and
   the builder then refuses with the arithmetic (§Refusals).
+- The CLI wallet (decided 2026-12-04) reads every output instead: it
+  talks to the user's own indexer or a service they chose, so it has no
+  reason to bound the read. Its claims, of its own address and of
+  another wallet's, spend at most 550 outputs (fewer if the user asks)
+  with the most estimated unclaimed orchids first, and leave out outputs
+  with nothing left to claim (`wallet/batch.py`). Same template, same
+  refusals; only the choice of inputs differs.
 
 ## Refusals
 
@@ -124,7 +131,7 @@ spends.
   template refuses past it — about 1 450 segwit or 1 700 taproot UTXOs.
   The check is in the shared template code (`wallet/land.py`). The
   builder never reaches it, since it gives the template at most 550
-  UTXOs (§Batches); the CLI wallet's claim of its own address can.
+  UTXOs (§Batches), and the CLI wallet at most 550 either.
 - A legacy funding address (`1…`, `m…`, `n…`): its signer always needs
   the previous transactions, which the service cannot supply (above).
   The message says to move the bitcoin to a segwit or taproot address

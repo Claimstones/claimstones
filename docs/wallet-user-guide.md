@@ -131,6 +131,13 @@ are involved and nothing can be spent. For an xpub the wallet derives
 the addresses itself and scans with the standard gap limit of 20, so
 it finds what any ordinary wallet would have used.
 
+Check reads every output of the address, however many. For an address
+with more than 550 it first says how many there are, since reading
+them all can take a while. The list shows the coins with the most
+orchids first, 20 at a time: Enter shows 20 more, `q` goes straight to
+the summary, whose totals always cover every coin. When the output is
+not a terminal (piped to a file, for instance) the whole list prints.
+
 Each coin shows three figures:
 
 - **sats** — the coin's bitcoin, untouched by anything here;
@@ -155,8 +162,12 @@ why the orchid figure is missing.
 claimstones-wallet claim 2
 ```
 
-A claim takes every coin on your address that still carries unclaimed
-orchids and claims them in one transaction. They land in the orchid
+A claim takes the coins on your address that still carry unclaimed
+orchids, those with the most orchids first, at most 550 of them, and
+claims them in one transaction. The menu asks how many (Enter for 550;
+`-batch N` on the command line); fewer means a smaller fee. More coins
+than that are claimed in turns: the plan says how many wait, and once
+this claim has confirmed, the next one takes them. They land in the orchid
 ledger as balance on the same address. Coins already claimed stay
 untouched. You choose the fee rate; the wallet shows the whole plan
 before anything is signed:
@@ -187,8 +198,10 @@ sats, and the orchids land on this wallet's address:
 claimstones-wallet collect <funding address> <fee rate>
 ```
 
-(or `[e]` in the menu). The wallet builds one transaction from every
-coin on that address and writes a `.psbt` beside the wallet file, to
+(or `[e]` in the menu). The wallet reads every coin on that address
+and builds one transaction from those with the most unclaimed orchids,
+at most 550 (or the number you give; claim again for the rest once it
+has confirmed), and writes a `.psbt` beside the wallet file, to
 sign in the wallet that holds the coins. **The signer pays the miner
 fee plus 330 sats, nothing more** — all the rest of the bitcoin
 returns to the address it came from, and the orchids arrive on this
@@ -213,7 +226,9 @@ nothing tells you. (Seen on signet with Sparrow, 2026-11-13.)
 Legacy addresses (`1...`) are refused for now: their signers need each
 coin's full previous transaction, which this server does not serve.
 Segwit and taproot addresses (`bc1...`, and `3...` wrapping segwit)
-work.
+work. Check marks a legacy address as such and says the way out: send
+the bitcoin to a segwit or taproot address (this wallet's own is one),
+then claim there; the sats keep their unclaimed orchids when they move.
 
 ## What the wallet will never do
 

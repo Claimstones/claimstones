@@ -37,16 +37,18 @@ import time
 
 import getpass
 
-from claimstones.bitcoin.descriptors import CheckInputError
+from claimstones.bitcoin.descriptors import CheckInputError, parse_line
 from claimstones.rpc_cookie import cookie_for_url
 from claimstones.wallet.check import CheckReport, orchids, parse_orchids, run_check
 from claimstones.wallet.claim import ClaimPlan, plan_claim, sign_claim
-from claimstones.wallet.collect import CollectPlan, plan_collect
 from claimstones.wallet.keys import (
     WalletKey, WalletKeyError, WalletLocked, change_password,
     check_new_password, is_locked, load_wallet, save_wallet,
 )
-from claimstones.wallet.land import TemplateError
+from claimstones.wallet.batch import (LEGACY_REFUSAL, SCRIPT_HASH_REFUSAL,
+                                      BatchCollectPlan, plan_collect_all)
+from claimstones.wallet.batch import no_claim_refusal as batch_refusal
+from claimstones.wallet.land import CLAIM_BATCH, TemplateError
 from claimstones.wallet.rpc import (
     DEFAULT_URL, IndexerRpc, RpcUnreachable, WalletRpcError,
 )
@@ -59,6 +61,7 @@ DEFAULT_WALLET = os.path.join(os.path.expanduser("~"),
                               ".claimstones", "wallet.code")
 
 _RULE = "-" * 54
+PAGE = 20           # rows per page in Check's list
 
 
 # ---------------------------------------------------------------------------
@@ -225,8 +228,14 @@ def _link(txid: str, network: str, out, text: str | None = None) -> str:
 
 def print_report(report: CheckReport, out=STDOUT, network: str = "main",
                  settled: int | str | None = None,
-                 index: dict | None = None) -> None:
+                 index: dict | None = None, more=None) -> None:
     """The UTXO report of Check and Balance (layout of 2026-11-14).
+
+    Rows: the most estimated orchids first (without a node, the most
+    unclaimed sats), within each pasted line. `more(shown, total)` is
+    the pager, asked after every PAGE rows: False skips the rest of the
+    list and goes to the summary, which always covers every row. None
+    (output not a terminal) prints every row.
 
     Columns as wide as their widest value. Under an xpub or descriptor
     each row ends with the address that locks it, in full: the one to
@@ -247,7 +256,13 @@ def print_report(report: CheckReport, out=STDOUT, network: str = "main",
         head += f" — {_index_at(index)}"
     w(f"\n{head}\n")
 
-    rows = report.utxos
+    group = {}
+    for r in report.utxos:
+        group.setdefault(r.source, len(group))
+    rows = sorted(report.utxos, key=lambda r: (
+        group[r.source],
+        -(r.seeds if r.seeds is not None else r.latent_sats),
+        -r.latent_sats, r.outpoint))
     shorts = [_short(r.outpoint) for r in rows]
     sats = [f"{r.sats:,}" for r in rows]
     latent = [f"{r.latent_sats:,}" for r in rows]
@@ -256,10 +271,25 @@ def print_report(report: CheckReport, out=STDOUT, network: str = "main",
     width = lambda col: max(map(len, col), default=0)
     w_short, w_sats, w_latent, w_est = map(width, (shorts, sats, latent, est))
     source = None
-    for row, short, s, lat, e in zip(rows, shorts, sats, latent, est):
+    hidden = 0
+    for n, (row, short, s, lat, e) in enumerate(
+            zip(rows, shorts, sats, latent, est)):
+        if more is not None and n and n % PAGE == 0:
+            out.flush()
+            if not more(n, len(rows)):
+                hidden = len(rows) - n
+                break
         if row.source != source:
             source = row.source
             label = source if len(source) <= 64 else source[:61] + "..."
+            mine = [r for r in rows if r.source == source]
+            one = row.address == source
+            if any(r.legacy for r in mine):
+                label += ("  (legacy address)" if one
+                          else "  (legacy addresses)")
+            elif any(r.script_hash for r in mine):
+                label += ("  (script address)" if one
+                          else "  (script addresses)")
             w(f"\n  {label}\n")
         link = _link(row.outpoint.rpartition(":")[0], network, out, short)
         line = (f"    {link}{' ' * (w_short - len(short))}  {s:>{w_sats}} sats"
@@ -270,6 +300,8 @@ def print_report(report: CheckReport, out=STDOUT, network: str = "main",
             line += f"{' ' * (w_est - len(e))}   adr {row.address}"
         w(line + "\n")
 
+    if hidden:
+        w(f"\n({hidden:,} more rows not shown)\n")
     w("\n")
     if report.valued_at_height is not None and rows:
         w(f"* estimate based on claim height {report.valued_at_height:,}"
@@ -294,6 +326,22 @@ def print_report(report: CheckReport, out=STDOUT, network: str = "main",
     for label, value in totals:
         w(f"{label:<{w_label}}{' ' * (w_whole - whole(value))}{value}\n")
     w("\n")
+    if any(r.legacy for r in rows):
+        w(f"Legacy address: {LEGACY_REFUSAL}\n\n")
+    if any(r.script_hash for r in rows):
+        w(f"Script address: {SCRIPT_HASH_REFUSAL}\n\n")
+    # Addresses that need more than one claim (wording placeholder).
+    unclaimed: dict[str, int] = {}
+    for r in rows:
+        if r.latent_sats > 0 and not (r.legacy or r.script_hash):
+            where = r.address or r.source
+            unclaimed[where] = unclaimed.get(where, 0) + 1
+    for where, n in unclaimed.items():
+        if n > CLAIM_BATCH:
+            claims = -(-n // CLAIM_BATCH)
+            w(f"{where}: {n:,} outputs hold unclaimed orchids; a claim"
+              f" spends at most {CLAIM_BATCH} outputs, those with the most orchids"
+              f" first, so it takes {claims} claims.\n\n")
 
 
 def _report(rpc: IndexerRpc, network: str, lines: list[str]) -> CheckReport | None:
@@ -318,12 +366,81 @@ def _info(rpc: IndexerRpc) -> dict | None:
         return None
 
 
-def do_check(rpc: IndexerRpc, network: str, lines: list[str], out=STDOUT) -> int:
+def _count_first(rpc: IndexerRpc, line: str, network: str) -> int | None:
+    """How many outputs a single address holds, before reading them:
+    the index counts without reading (getlatent's utxo_count, one output
+    valued). None for an xpub or descriptor, or when the server cannot
+    say (no host node, an older server)."""
+    try:
+        branches = parse_line(line, network)
+    except CheckInputError:
+        return None
+    if len(branches) != 1 or branches[0].ranged:
+        return None
+    try:
+        reply = rpc.getlatent(branches[0].derive(0).script.hex(), 1)
+    except (WalletRpcError, RpcUnreachable, OSError):
+        return None
+    return reply.get("utxo_count")
+
+
+def _pager(shown: int, total: int) -> bool:
+    """The usual pager answer: Enter for the next page, q to stop."""
+    step = min(PAGE, total - shown)
+    try:
+        answer = input(f"-- {shown:,} of {total:,} -- [Enter] {step} more"
+                       " · [q] summary> ")
+    except EOFError:
+        return False
+    return answer.strip().lower() not in ("q", "quit")
+
+
+def _interactive() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def do_check(rpc: IndexerRpc, network: str, lines: list[str], out=STDOUT,
+             more=None) -> int:
+    for line in lines:
+        n = _count_first(rpc, line, network)
+        if n is not None and n > CLAIM_BATCH:
+            out.write(f"{line}: {n:,} outputs, reading them all...\n")
+            out.flush()
     report = _report(rpc, network, lines)
     if report is None:
         return 1
-    print_report(report, out, network, index=_info(rpc))
+    print_report(report, out, network, index=_info(rpc), more=more)
     return 0
+
+
+def _left_note(spent: int, left: int, left_seeds: int | None, out) -> None:
+    """A claim in batches says what it takes and what waits (wording
+    placeholder until Svein's review)."""
+    if not left:
+        return
+    est = (f" (est. {orchids(left_seeds)} orchids)"
+           if left_seeds is not None else "")
+    holds = "output holds" if left == 1 else "outputs hold"
+    out.write(f"This claim spends the {spent:,} outputs with the most"
+              f" unclaimed orchids. {left:,} more {holds} unclaimed"
+              f" orchids{est}: claim again for them once this claim has"
+              " confirmed.\n")
+
+
+def _ask_batch() -> int | None:
+    """Outputs per claim, Enter for the default; None to give up."""
+    try:
+        raw = input(f"outputs to claim, most orchids first"
+                    f" [{CLAIM_BATCH}]> ").strip()
+    except EOFError:
+        return None
+    if not raw:
+        return CLAIM_BATCH
+    try:
+        return int(raw)
+    except ValueError:
+        print(f"not a whole number: {raw}")
+        return None
 
 
 def print_claim_plan(plan: ClaimPlan, out=STDOUT,
@@ -333,6 +450,7 @@ def print_claim_plan(plan: ClaimPlan, out=STDOUT,
     w = out.write
     s = plan.summary
     w(f"\n{_RULE}\nOn this wallet's address:\n")
+    _left_note(len(s.inputs), plan.left_outputs, plan.left_seeds, out)
     w(f"{s.input_sats:,} sats in, {plan.latent_sats:,} of them unclaimed\n")
     if plan.skipped:
         w(f"({_utxos(plan.skipped)} on the address with nothing left to"
@@ -351,9 +469,10 @@ def print_claim_plan(plan: ClaimPlan, out=STDOUT,
 
 
 def do_claim(rpc: IndexerRpc, key: WalletKey, fee_rate: float,
-             out=STDOUT, ask=input, network: str = "main") -> int:
+             out=STDOUT, ask=input, network: str = "main",
+             batch: int = CLAIM_BATCH) -> int:
     try:
-        plan = plan_claim(key, rpc, fee_rate)
+        plan = plan_claim(key, rpc, fee_rate, batch)
     except TemplateError as e:
         print(f"cannot claim: {e}", file=sys.stderr)
         return 1
@@ -388,16 +507,13 @@ def do_claim(rpc: IndexerRpc, key: WalletKey, fee_rate: float,
     return 0
 
 
-def print_collect_plan(plan: CollectPlan, out=STDOUT) -> None:
+def print_collect_plan(plan: BatchCollectPlan, out=STDOUT) -> None:
     """What is on the funding address and what claiming it yields; what
     the signer pays follows the file names, in do_collect."""
     w = out.write
     s = plan.summary
     w(f"\n{_RULE}\nOn address {plan.funding_address}:\n")
-    if plan.cut_off:
-        w(f"this claim spends the first {len(s.inputs):,} of the"
-          f" {plan.utxo_count:,} UTXOs on the address; when it has"
-          " confirmed, claim again for the next ones\n")
+    _left_note(len(s.inputs), plan.left_outputs, plan.left_seeds, out)
     w(f"{s.input_sats:,} sats in, {plan.latent_sats:,} of them unclaimed\n")
     if plan.seeds is not None:
         w(f"est. orchids to be landed: {orchids(plan.seeds)} (valued at"
@@ -410,13 +526,16 @@ def print_collect_plan(plan: CollectPlan, out=STDOUT) -> None:
 
 def do_collect(rpc: IndexerRpc, key: WalletKey, network: str,
                funding_address: str, fee_rate: float,
-               out_dir: str = ".", out=STDOUT) -> int:
+               out_dir: str = ".", out=STDOUT,
+               batch: int = CLAIM_BATCH) -> int:
     """out_dir is where the PSBT lands; the callers pass the wallet
     file's folder, so the file is found where the wallet is, not in
-    whatever directory the terminal happened to be in."""
+    whatever directory the terminal happened to be in. Every output of
+    the address is read; `batch` of them, most orchids first, are spent
+    (wallet/batch.py)."""
     try:
-        plan = plan_collect(key.script, funding_address, rpc, fee_rate,
-                            network)
+        plan = plan_collect_all(key.script, funding_address, rpc, fee_rate,
+                                network, batch)
     except TemplateError as e:
         print(f"cannot build: {e}", file=sys.stderr)
         return 1
@@ -820,7 +939,8 @@ def menu(rpc: IndexerRpc, network: str, wallet_path: str) -> int:
         if choice in ("c", "check"):
             lines = _prompt_lines()
             if lines:
-                do_check(rpc, network, lines)
+                do_check(rpc, network, lines,
+                         more=_pager if _interactive() else None)
             continue
         if choice in ("k", "claim") and key is not None:
             try:
@@ -832,7 +952,10 @@ def menu(rpc: IndexerRpc, network: str, wallet_path: str) -> int:
             except ValueError:
                 print(f"not a number: {raw}")
                 continue
-            do_claim(rpc, key, fee_rate, network=network)
+            batch = _ask_batch()
+            if batch is None:
+                continue
+            do_claim(rpc, key, fee_rate, network=network, batch=batch)
             continue
         if choice in ("a", "receive", "address") and key is not None:
             do_receive(key, network)
@@ -883,7 +1006,13 @@ def menu(rpc: IndexerRpc, network: str, wallet_path: str) -> int:
             continue
         if choice in ("e", "collect") and key is not None:
             try:
-                addr = input("funding address (holds the bitcoin)> ").strip()
+                addr = input("funding address (holds the unclaimed sats)> ").strip()
+                refusal = no_claim_refusal(addr, network)
+                if refusal:
+                    print(f"cannot build: {refusal}\n"
+                          "This wallet's address is one: [a] receive,"
+                          " then [k] claim.")
+                    continue
                 raw = input("fee rate (sat/vB)> ").strip()
             except EOFError:
                 continue
@@ -894,8 +1023,11 @@ def menu(rpc: IndexerRpc, network: str, wallet_path: str) -> int:
             except ValueError:
                 print(f"not a number: {raw}")
                 continue
+            batch = _ask_batch()
+            if batch is None:
+                continue
             do_collect(rpc, key, network, addr, fee_rate,
-                       _beside(wallet_path))
+                       _beside(wallet_path), batch=batch)
             continue
         if choice in ("n", "new") and key is None:
             key = _create_wallet(wallet_path, network)
@@ -932,6 +1064,10 @@ def build_parser() -> argparse.ArgumentParser:
                          " collect: funding address + fee rate;"
                          " send: address + orchids + fee rate;"
                          " withdraw: address + sats + fee rate")
+    ap.add_argument("-batch", type=int, default=CLAIM_BATCH, metavar="N",
+                    help="claim and collect: spend at most N outputs, those"
+                         " with the most orchids first (1 to %(default)s,"
+                         " default %(default)s)")
     ap.add_argument("-log", metavar="FILE",
                     help="append the session to FILE as the terminal shows"
                          " it, answers included; the wallet code and the"
@@ -964,6 +1100,19 @@ def main(argv=None) -> int:
             log.write(f"--- exit {rc}\n")
 
 
+def no_claim_refusal(address: str, network: str) -> str | None:
+    """Why no claim can be built from a single legacy or script address,
+    with the way out; None for anything else, unreadable included, which
+    is left to the builder to judge."""
+    try:
+        branches = parse_line(address, network)
+    except CheckInputError:
+        return None
+    if len(branches) != 1 or branches[0].ranged:
+        return None
+    return batch_refusal(branches[0].derive(0).script)
+
+
 def make_rpc(args) -> IndexerRpc:
     """-rpccookie, else -rpcuser, else the server's per-user copy
     (indexer-rpc.md §Auth), else no auth."""
@@ -980,7 +1129,8 @@ def _run(args) -> int:
 
     if args.command == "check":
         lines = args.lines or [l.strip() for l in sys.stdin if l.strip()]
-        return do_check(rpc, args.network, lines)
+        return do_check(rpc, args.network, lines,
+                        more=_pager if _interactive() else None)
     if args.command is None:
         return menu(rpc, args.network, args.wallet)
 
@@ -1020,10 +1170,11 @@ def _run(args) -> int:
     if args.command == "backup":
         return do_backup(key, confirm=confirm)
     if args.command == "claim":
-        return do_claim(rpc, key, fee_rate, network=args.network)
+        return do_claim(rpc, key, fee_rate, network=args.network,
+                        batch=args.batch)
     if args.command == "collect":
         return do_collect(rpc, key, args.network, args.lines[0], fee_rate,
-                          _beside(args.wallet))
+                          _beside(args.wallet), batch=args.batch)
     if args.command == "send":
         return do_send(rpc, key, args.network, args.lines[0], args.lines[1],
                        fee_rate, confirm=confirm)

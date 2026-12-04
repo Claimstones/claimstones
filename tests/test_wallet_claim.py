@@ -124,6 +124,24 @@ class PlanClaimTests(unittest.TestCase):
         with self.assertRaisesRegex(TemplateError, "already claimed"):
             plan_claim(KEY, wallet_rpc(utxo(1, 20_000, latent=0)), 1.0)
 
+    def test_most_orchids_first_in_batches(self):
+        rpc = wallet_rpc(utxo(1, 10_000), utxo(2, 90_000),
+                         utxo(3, 50_000), utxo(4, 5_000, latent=0))
+        plan = plan_claim(KEY, rpc, 1.0, batch=2)
+        spent = sorted(i.split(":")[1] for i in plan.summary.inputs)
+        self.assertEqual(spent, ["2", "3"])
+        self.assertEqual((plan.left_outputs, plan.left_seeds),
+                         (1, 10_000 // 10))
+        self.assertEqual(plan.skipped, 1)
+        with self.assertRaisesRegex(TemplateError, "1 to 550 outputs"):
+            plan_claim(KEY, rpc, 1.0, batch=551)
+        out = io.StringIO()
+        print_claim_plan(plan, out)
+        self.assertIn("This claim spends the 2 outputs with the most"
+                      " unclaimed orchids.", out.getvalue())
+        self.assertIn("1 more output holds unclaimed orchids",
+                      out.getvalue())
+
     def test_without_a_node_the_claim_still_builds(self):
         plan = plan_claim(KEY, wallet_rpc(utxo(1, 50_000), node=False), 1.0)
         self.assertIsNone(plan.seeds)
